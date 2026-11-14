@@ -1,0 +1,67 @@
+name: Auto Build Komari Agent (ARMv5 & MIPSle Softfloat)
+
+on:
+  schedule:
+    - cron: '0 3 * * *' # 每天 UTC 03:00 (北京时间 11:00) 自动检查上游更新
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  check-and-build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check upstream latest release
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          UPSTREAM_TAG=$(curl -s https://api.github.com/repos/komari-monitor/komari-agent/releases/latest | jq -r '.tag_name')
+          echo "Upstream tag: $UPSTREAM_TAG"
+          LOCAL_TAG=$(gh release list --repo "${{ github.repository }}" --limit 1 --json tagName --jq '.[0].tagName' 2>/dev/null || echo "")
+          echo "Local tag: $LOCAL_TAG"
+          echo "tag=$UPSTREAM_TAG" >> $GITHUB_OUTPUT
+          if [ -z "$UPSTREAM_TAG" ] || [ "$UPSTREAM_TAG" = "null" ]; then
+            echo "Failed to fetch upstream tag"
+            exit 1
+          fi
+          if [ "$UPSTREAM_TAG" = "$LOCAL_TAG" ]; then
+            echo "Already up to date."
+            echo "should_build=false" >> $GITHUB_OUTPUT
+          else
+            echo "New version found! Building..."
+            echo "should_build=true" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Checkout upstream source
+        if: steps.check.outputs.should_build == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: komari-monitor/komari-agent
+          ref: ${{ steps.check.outputs.tag }}
+          path: src
+
+      - name: Setup Go
+        if: steps.check.outputs.should_build == 'true'
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
+
+      - name: Build binaries
+        if: steps.check.outputs.should_build == 'true'
+        working-directory: src
+        run: |
+          mkdir -p ../dist
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=5 go build -ldflags="-s -w" -o ../dist/komari-agent-linux-armv5 .
+          CGO_ENABLED=0 GOOS=linux GOARCH=mipsle GOMIPS=softfloat go build -ldflags="-s -w" -o ../dist/komari-agent-linux-mipsle-softfloat .
+
+      - name: Create GitHub Release
+        if: steps.check.outputs.should_build == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${{ steps.check.outputs.tag }}" dist/* \
+            --repo "${{ github.repository }}" \
+            --title "Komari Agent ${{ steps.check.outputs.tag }} (ARMv5 & MIPSle)" \
+            --notes "Auto-built from komari-monitor/komari-agent@${{ steps.check.outputs.tag }} for ZXHN E1630 (ARMv5) and OpenWrt MT7621 (MIPSle softfloat)."
