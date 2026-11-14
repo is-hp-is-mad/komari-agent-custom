@@ -12,6 +12,29 @@ jobs:
   check-and-build:
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout current repo for keepalive check
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          path: repo
+
+      - name: Keepalive (update .keepalive every 50 days)
+        working-directory: repo
+        run: |
+          LAST_COMMIT=$(git log -1 --format=%ct)
+          NOW=$(date +%s)
+          DIFF=$((NOW - LAST_COMMIT))
+          if [ "$DIFF" -gt 4320000 ]; then
+            date -u +"%Y-%m-%dT%H:%M:%SZ" > .keepalive
+            git config user.name "is-hp-is-mad"
+            git config user.email "is-hp-is-mad@users.noreply.github.com"
+            git add .keepalive
+            git commit -m "chore: keepalive (50 days)"
+            git push
+          else
+            echo "Last commit was $((DIFF / 86400)) days ago, no keepalive needed."
+          fi
+
       - name: Check upstream latest release
         id: check
         env:
