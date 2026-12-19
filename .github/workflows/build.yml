@@ -19,9 +19,6 @@ permissions:
 
 env:
   UPSTREAM_REPO: komari-monitor/komari-agent
-  # 上游 agent 的版本号和自更新仓库都是这个包里的变量，编译时用 -X 写入
-  # 不写入的话版本号是源码里的默认值 0.0.1，面板上显示的就是它
-  VERSION_PKG: github.com/komari-monitor/komari-agent/update
   # agent 自更新时按 komari-agent-linux-arm / komari-agent-linux-mipsle 这两个名字找文件
   # 设为 'true' 会在 Release 里多放这两个名字的副本，设备就能从本仓库自更新
   # 设为 'false' 时设备不会自更新（本仓库里找不到它要的文件名）
@@ -115,61 +112,9 @@ jobs:
         working-directory: src
         env:
           TAG: ${{ steps.check.outputs.tag }}
-        run: |
-          set -euo pipefail
-          # 上游要是改了这两个变量的名字或位置，-X 会悄悄失效，所以先确认它们还在
-          for var in CurrentVersion Repo; do
-            if ! grep -Eq "^[[:space:]]*${var}[[:space:]]+string" update/update.go; then
-              echo "::error::update/update.go no longer declares ${var}; the version injection needs a fix"
-              exit 1
-            fi
-          done
-
-          LDFLAGS="-s -w -buildid= -X ${VERSION_PKG}.CurrentVersion=${TAG} -X ${VERSION_PKG}.Repo=${GITHUB_REPOSITORY}"
-
-          # 用同一套参数在本机跑一个小测试，确认两个值真的写进去了
-          cat > update/zz_injected_version_test.go <<'EOF'
-          package update
-
-          import (
-              "os"
-              "testing"
-          )
-
-          func TestZZInjectedVersion(t *testing.T) {
-              if want := os.Getenv("WANT_VERSION"); CurrentVersion != want {
-                  t.Fatalf("CurrentVersion = %q, want %q", CurrentVersion, want)
-              }
-              if want := os.Getenv("WANT_REPO"); Repo != want {
-                  t.Fatalf("Repo = %q, want %q", Repo, want)
-              }
-          }
-          EOF
-          WANT_VERSION="$TAG" WANT_REPO="$GITHUB_REPOSITORY" \
-            go test -count=1 -ldflags="$LDFLAGS" -run '^TestZZInjectedVersion$' ./update/
-          rm update/zz_injected_version_test.go
-
-          mkdir -p ../dist
-          CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=5 \
-            go build -trimpath -ldflags="$LDFLAGS" -o ../dist/komari-agent-linux-armv5 .
-          CGO_ENABLED=0 GOOS=linux GOARCH=mipsle GOMIPS=softfloat \
-            go build -trimpath -ldflags="$LDFLAGS" -o ../dist/komari-agent-linux-mipsle-softfloat .
-
-          # 成品里也要能找到写进去的仓库名
-          for f in ../dist/*; do
-            if ! grep -aFq "$GITHUB_REPOSITORY" "$f"; then
-              echo "::error::$f does not contain the injected values"
-              exit 1
-            fi
-          done
-
-          if [ "$SELF_UPDATE_ASSETS" = "true" ]; then
-            cp ../dist/komari-agent-linux-armv5 ../dist/komari-agent-linux-arm
-            cp ../dist/komari-agent-linux-mipsle-softfloat ../dist/komari-agent-linux-mipsle
-          fi
-
-          ls -l ../dist
-          (cd ../dist && sha256sum *)
+          OUT_DIR: ${{ github.workspace }}/dist
+        # 编译参数（版本号写到哪个变量）由 build.sh 从上游自己的发版脚本里读出来
+        run: bash "$GITHUB_WORKSPACE/repo/build.sh"
 
       - name: Create or update GitHub Release
         if: steps.check.outputs.should_build == 'true' && inputs.dry_run != true
