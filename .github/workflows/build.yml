@@ -20,9 +20,10 @@ permissions:
 env:
   UPSTREAM_REPO: komari-monitor/komari-agent
   # agent 自更新时按 komari-agent-linux-arm / komari-agent-linux-mipsle 这两个名字找文件
-  # 设为 'true' 会在 Release 里多放这两个名字的副本，设备就能从本仓库自更新
-  # 设为 'false' 时设备不会自更新（本仓库里找不到它要的文件名）
-  SELF_UPDATE_ASSETS: 'false'
+  # 'true'：Release 里多放这两个名字的副本，路由器上的 agent 会自己从本仓库更新
+  #         （只在同一个 主.次 版本里往上升，比如 1.7.0 -> 1.7.x）
+  # 'false'：不放副本，设备找不到它要的文件名，就不会自更新
+  SELF_UPDATE_ASSETS: 'true'
 
 jobs:
   check-and-build:
