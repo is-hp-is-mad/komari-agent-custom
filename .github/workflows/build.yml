@@ -4,9 +4,28 @@ on:
   schedule:
     - cron: '0 3 * * *' # 每天 UTC 03:00 (北京时间 11:00) 自动检查上游更新
   workflow_dispatch:
+    inputs:
+      force:
+        description: '即使已是最新也重新编译，并替换该版本 Release 里的文件'
+        type: boolean
+        default: false
+      dry_run:
+        description: '只编译和检查，不创建也不修改 Release'
+        type: boolean
+        default: false
 
 permissions:
   contents: write
+
+env:
+  UPSTREAM_REPO: komari-monitor/komari-agent
+  # 上游 agent 的版本号和自更新仓库都是这个包里的变量，编译时用 -X 写入
+  # 不写入的话版本号是源码里的默认值 0.0.1，面板上显示的就是它
+  VERSION_PKG: github.com/komari-monitor/komari-agent/update
+  # agent 自更新时按 komari-agent-linux-arm / komari-agent-linux-mipsle 这两个名字找文件
+  # 设为 'true' 会在 Release 里多放这两个名字的副本，设备就能从本仓库自更新
+  # 设为 'false' 时设备不会自更新（本仓库里找不到它要的文件名）
+  SELF_UPDATE_ASSETS: 'false'
 
 jobs:
   check-and-build:
@@ -39,29 +58,48 @@ jobs:
         id: check
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FORCE: ${{ inputs.force }}
         run: |
-          UPSTREAM_TAG=$(curl -s https://api.github.com/repos/komari-monitor/komari-agent/releases/latest | jq -r '.tag_name')
+          UPSTREAM_TAG=$(gh api "repos/${UPSTREAM_REPO}/releases/latest" --jq '.tag_name' || echo "")
           echo "Upstream tag: $UPSTREAM_TAG"
-          LOCAL_TAG=$(gh release list --repo "${{ github.repository }}" --limit 1 --json tagName --jq '.[0].tagName' 2>/dev/null || echo "")
-          echo "Local tag: $LOCAL_TAG"
-          echo "tag=$UPSTREAM_TAG" >> $GITHUB_OUTPUT
-          if [ -z "$UPSTREAM_TAG" ] || [ "$UPSTREAM_TAG" = "null" ]; then
-            echo "Failed to fetch upstream tag"
+          # tag 会写进编译参数和 Release 名，只接受 1.2.3 / v1.2.3 这种格式
+          if ! printf '%s' "$UPSTREAM_TAG" | grep -Eq '^v?[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::Failed to fetch upstream tag, or it is not a plain x.y.z version"
             exit 1
           fi
-          if [ "$UPSTREAM_TAG" = "$LOCAL_TAG" ]; then
-            echo "Already up to date."
-            echo "should_build=false" >> $GITHUB_OUTPUT
+          echo "tag=$UPSTREAM_TAG" >> "$GITHUB_OUTPUT"
+
+          WANTED="komari-agent-linux-armv5 komari-agent-linux-mipsle-softfloat"
+          if [ "$SELF_UPDATE_ASSETS" = "true" ]; then
+            WANTED="$WANTED komari-agent-linux-arm komari-agent-linux-mipsle"
+          fi
+          if HAVE=$(gh release view "$UPSTREAM_TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' 2>/dev/null); then
+            echo "release_exists=true" >> "$GITHUB_OUTPUT"
+            MISSING=""
+            for name in $WANTED; do
+              printf '%s\n' "$HAVE" | grep -Fxq "$name" || MISSING="$MISSING $name"
+            done
+            if [ "$FORCE" = "true" ]; then
+              echo "Release $UPSTREAM_TAG exists, rebuilding because force was set."
+              echo "should_build=true" >> "$GITHUB_OUTPUT"
+            elif [ -n "$MISSING" ]; then
+              echo "Release $UPSTREAM_TAG exists but lacks:$MISSING. Rebuilding..."
+              echo "should_build=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "Already up to date."
+              echo "should_build=false" >> "$GITHUB_OUTPUT"
+            fi
           else
+            echo "release_exists=false" >> "$GITHUB_OUTPUT"
             echo "New version found! Building..."
-            echo "should_build=true" >> $GITHUB_OUTPUT
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Checkout upstream source
         if: steps.check.outputs.should_build == 'true'
         uses: actions/checkout@v4
         with:
-          repository: komari-monitor/komari-agent
+          repository: ${{ env.UPSTREAM_REPO }}
           ref: ${{ steps.check.outputs.tag }}
           path: src
 
@@ -69,22 +107,85 @@ jobs:
         if: steps.check.outputs.should_build == 'true'
         uses: actions/setup-go@v5
         with:
-          go-version: '1.23'
+          go-version-file: src/go.mod
+          cache-dependency-path: src/go.sum
 
       - name: Build binaries
         if: steps.check.outputs.should_build == 'true'
         working-directory: src
+        env:
+          TAG: ${{ steps.check.outputs.tag }}
         run: |
-          mkdir -p ../dist
-          CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=5 go build -ldflags="-s -w" -o ../dist/komari-agent-linux-armv5 .
-          CGO_ENABLED=0 GOOS=linux GOARCH=mipsle GOMIPS=softfloat go build -ldflags="-s -w" -o ../dist/komari-agent-linux-mipsle-softfloat .
+          set -euo pipefail
+          # 上游要是改了这两个变量的名字或位置，-X 会悄悄失效，所以先确认它们还在
+          for var in CurrentVersion Repo; do
+            if ! grep -Eq "^[[:space:]]*${var}[[:space:]]+string" update/update.go; then
+              echo "::error::update/update.go no longer declares ${var}; the version injection needs a fix"
+              exit 1
+            fi
+          done
 
-      - name: Create GitHub Release
-        if: steps.check.outputs.should_build == 'true'
+          LDFLAGS="-s -w -buildid= -X ${VERSION_PKG}.CurrentVersion=${TAG} -X ${VERSION_PKG}.Repo=${GITHUB_REPOSITORY}"
+
+          # 用同一套参数在本机跑一个小测试，确认两个值真的写进去了
+          cat > update/zz_injected_version_test.go <<'EOF'
+          package update
+
+          import (
+              "os"
+              "testing"
+          )
+
+          func TestZZInjectedVersion(t *testing.T) {
+              if want := os.Getenv("WANT_VERSION"); CurrentVersion != want {
+                  t.Fatalf("CurrentVersion = %q, want %q", CurrentVersion, want)
+              }
+              if want := os.Getenv("WANT_REPO"); Repo != want {
+                  t.Fatalf("Repo = %q, want %q", Repo, want)
+              }
+          }
+          EOF
+          WANT_VERSION="$TAG" WANT_REPO="$GITHUB_REPOSITORY" \
+            go test -count=1 -ldflags="$LDFLAGS" -run '^TestZZInjectedVersion$' ./update/
+          rm update/zz_injected_version_test.go
+
+          mkdir -p ../dist
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=5 \
+            go build -trimpath -ldflags="$LDFLAGS" -o ../dist/komari-agent-linux-armv5 .
+          CGO_ENABLED=0 GOOS=linux GOARCH=mipsle GOMIPS=softfloat \
+            go build -trimpath -ldflags="$LDFLAGS" -o ../dist/komari-agent-linux-mipsle-softfloat .
+
+          # 成品里也要能找到写进去的仓库名
+          for f in ../dist/*; do
+            if ! grep -aFq "$GITHUB_REPOSITORY" "$f"; then
+              echo "::error::$f does not contain the injected values"
+              exit 1
+            fi
+          done
+
+          if [ "$SELF_UPDATE_ASSETS" = "true" ]; then
+            cp ../dist/komari-agent-linux-armv5 ../dist/komari-agent-linux-arm
+            cp ../dist/komari-agent-linux-mipsle-softfloat ../dist/komari-agent-linux-mipsle
+          fi
+
+          ls -l ../dist
+          (cd ../dist && sha256sum *)
+
+      - name: Create or update GitHub Release
+        if: steps.check.outputs.should_build == 'true' && inputs.dry_run != true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.check.outputs.tag }}
+          RELEASE_EXISTS: ${{ steps.check.outputs.release_exists }}
         run: |
-          gh release create "${{ steps.check.outputs.tag }}" dist/* \
-            --repo "${{ github.repository }}" \
-            --title "Komari Agent ${{ steps.check.outputs.tag }} (ARMv5 & MIPSle)" \
-            --notes "Auto-built from komari-monitor/komari-agent@${{ steps.check.outputs.tag }} for ZXHN E1630 (ARMv5) and OpenWrt MT7621 (MIPSle softfloat)."
+          set -euo pipefail
+          NOTES="Auto-built from ${UPSTREAM_REPO}@${TAG} for ZXHN E1630 (ARMv5) and OpenWrt MT7621 (MIPSle softfloat). The version ${TAG} is built in, so the Komari panel shows it."
+          if [ "$RELEASE_EXISTS" = "true" ]; then
+            gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes "$NOTES"
+          else
+            gh release create "$TAG" dist/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "Komari Agent ${TAG} (ARMv5 & MIPSle)" \
+              --notes "$NOTES"
+          fi
